@@ -427,6 +427,12 @@ func TestRepackThenCleanupRealShape(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	msgs := obj["messages"].([]any)
+	// 渠道整形按 WorkBuddy 要求补了首条默认 system，先去掉再核对配对结构。
+	if len(msgs) > 0 {
+		if m, ok := msgs[0].(map[string]any); ok && m["role"] == "system" && m["content"] == defaultSystem {
+			msgs = msgs[1:]
+		}
+	}
 	if len(msgs) != 9 {
 		t.Fatalf("消息数不应变化，实际 %d", len(msgs))
 	}

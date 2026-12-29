@@ -324,9 +324,15 @@ func TestRepairThenPrepareBodyIsIdempotent(t *testing.T) {
 	if changed2 || nd2 != 0 || no2 != 0 || mv2 != 0 {
 		t.Fatalf("修补结果不幂等：changed=%v %d/%d/%d\n%s", changed2, nd2, no2, mv2, again)
 	}
-	// 再进渠道侧兜底（PrepareBody 含 repack+cleanup）：消息条数不得再变
+	// 再进渠道侧兜底（PrepareBody 含 repack+cleanup）：消息条数不得再变。
+	// 渠道整形现在会按 WorkBuddy 要求补首条默认 system，比较前先把它去掉——
+	// 本条不变量守的是「tool 配对修补不增删消息」。
 	viaChannel := PrepareBody(fixed)
-	if n1, n2 := len(decodeMsgs(t, fixed)), len(decodeMsgs(t, viaChannel)); n1 != n2 {
+	got := decodeMsgs(t, viaChannel)
+	if len(got) > 0 && got[0].Role == "system" && got[0].Content == defaultSystem {
+		got = got[1:]
+	}
+	if n1, n2 := len(decodeMsgs(t, fixed)), len(got); n1 != n2 {
 		t.Fatalf("渠道侧兜底改动了已修补的体：%d → %d", n1, n2)
 	}
 }

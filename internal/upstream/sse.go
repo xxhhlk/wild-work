@@ -289,6 +289,8 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// （不臆造：单边有值无法合成可信的 total）。
 		resp["usage"] = ensureUsageTotal(usage)
 	}
+	// DeepSeek 系把工具调用写成 DSML 文本时，转回标准 tool_calls。
+	convertDSMLAggregate(resp)
 	return resp, nil
 }
 
@@ -514,6 +516,12 @@ func normalizeFrame(obj map[string]any) map[string]any {
 				if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
 					delta["tool_calls"] = tcs
 				}
+				// WorkBuddy 的会话签名（thinking 块等）随 delta.extra_fields 下发，
+				// 客户端下一轮原样贴回才能通过签名校验（magpie extraTap/extraFieldsOn
+				// 同一字段）。之前被白名单剥掉 ⇒ 客户端无从回传。
+				if ef, ok := d["extra_fields"]; ok && ef != nil {
+					delta["extra_fields"] = ef
+				}
 				if fc, ok := d["function_call"]; ok && fc != nil {
 					// 空占位 function_call（name/arguments 全空）视为噪声剔除
 					keep := false
@@ -585,6 +593,9 @@ func streamCore(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
 	toolCallSeen := map[int]bool{}
 
+	// dsml：DeepSeek 系把工具调用写成 DSML 文本时的流式还原器（每个流一个）。
+	dsml := &dsmlStreamFilter{}
+
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
 	// （issue #35：同一条 SSE 消息所有帧共用一个真实 id，后台按 id 归并；此前中间帧
 	// 一律补 chatcmpl-wb2api 哨兵，造成同流 id 分裂）。全流无真实 id → 才出现哨兵。
@@ -612,6 +623,7 @@ func streamCore(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 仅 JSON 解析成功时计数记为一次有效转发（JSON 解析失败照常降级原样写出，但不计数）。
 	writeFrame := func(payload string) (int, error) {
 		var obj map[string]any
+		var dsmlExtra []map[string]any
 		valid := 0
 		if json.Unmarshal([]byte(payload), &obj) == nil {
 			// 思考链死循环守卫：喂入 reasoning_content 增量，命中即中断。
@@ -641,6 +653,33 @@ func streamCore(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				}
 				return 1, nil
 			}
+			// DeepSeek 系 DSML 文本工具调用：delta.content 跨帧缓冲，闭标签到了
+			// 产出标准 tool_calls 帧（见 dsml.go）。
+			if chs, ok := obj["choices"].([]any); ok {
+				for _, ci := range chs {
+					c, ok := ci.(map[string]any)
+					if !ok {
+						continue
+					}
+					d, ok := c["delta"].(map[string]any)
+					if !ok {
+						continue
+					}
+					s, ok := d["content"].(string)
+					if !ok || s == "" {
+						continue
+					}
+					text, frame := dsml.feed(s)
+					if text == "" {
+						delete(d, "content")
+					} else {
+						d["content"] = text
+					}
+					if frame != nil {
+						dsmlExtra = append(dsmlExtra, frame)
+					}
+				}
+			}
 			// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
 			stripToolCallNames(obj, toolCallSeen)
 			// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，
@@ -661,6 +700,21 @@ func streamCore(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		}
 		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
 			return 0, werr
+		}
+		for _, ef := range dsmlExtra {
+			if firstID != "" {
+				ef["id"] = firstID
+			}
+			if mv, ok := obj["model"]; ok && mv != nil {
+				ef["model"] = mv
+			}
+			raw, merr := json.Marshal(normalizeFrame(ef))
+			if merr != nil {
+				continue
+			}
+			if _, werr := io.WriteString(w, "data: "+string(raw)+"\n\n"); werr != nil {
+				return 0, werr
+			}
 		}
 		if fl != nil {
 			fl.Flush()
@@ -723,6 +777,30 @@ readLoop:
 			truncated = true
 			truncErr = "upstream stream truncated: " + err.Error()
 			break
+		}
+	}
+	// 流结束时吐出没收尾的 DSML 文本（截断块原样给客户端，不伪造调用）。
+	if rest := dsml.flush(); rest != "" {
+		frame := map[string]any{
+			"id":     firstID,
+			"object": "chat.completion.chunk",
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         map[string]any{"content": rest},
+				"finish_reason": nil,
+			}},
+		}
+		if firstID == "" {
+			frame["id"] = "chatcmpl-wb2api"
+		}
+		if raw, merr := json.Marshal(frame); merr == nil {
+			if _, werr := io.WriteString(w, "data: "+string(raw)+"\n\n"); werr != nil {
+				return werr
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			validFrames++
 		}
 	}
 	// 空流（0 有效帧）：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），

@@ -1,6 +1,8 @@
 // payload.go 改写发往上游的 chat 请求体：
 //  1. 强制 stream:true（上游拒绝非流式）
 //  2. tool_choice 归一化（上游该字段是 string，对象形式会 400 code=11101）
+//  3. 与 magpie 对齐的整形：内容分片归一、首条 system 补齐、reasoning 字段、
+//     工具名/Schema 修补、默认思考档（见 shape.go）
 package upstream
 
 import (
@@ -9,18 +11,34 @@ import (
 	"strings"
 )
 
-// PrepareBody 单 pass 改写；无法解析时原样返回。
-func PrepareBody(src []byte) []byte {
-	return prepareBodyInner(src)
+// shapeOptions 是请求整形的运行时参数（零值即通用整形）。
+type shapeOptions struct {
+	// workbuddy 开启 WorkBuddy 专有步骤：补首条 system、kimi 调用占位、
+	// 默认思考档、已通过形状的记忆。其它渠道（deepai 等）保持原样。
+	workbuddy bool
+	// defaultEffort 按模型取上游目录声明的默认思考档（空表示不注入）。
+	defaultEffort func(model string) string
 }
 
-func prepareBodyInner(src []byte) []byte {
+// PrepareBody 单 pass 改写；无法解析时原样返回。兼容旧调用方（其他渠道/测试）。
+func PrepareBody(src []byte) []byte {
+	out, _ := prepareBody(src, shapeOptions{})
+	return out
+}
+
+// prepareBodyWithNames 同 PrepareBody，额外返回「净化后的工具名 → 客户端原名」
+// 的映射，供响应侧把工具名还原。
+func prepareBodyWithNames(src []byte, opt shapeOptions) ([]byte, map[string]string) {
+	return prepareBody(src, opt)
+}
+
+func prepareBody(src []byte, opt shapeOptions) ([]byte, map[string]string) {
 	if len(src) == 0 {
-		return src
+		return src, nil
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(src, &obj); err != nil {
-		return src
+		return src, nil
 	}
 	obj["stream"] = true
 	// max_completion_tokens → max_tokens 翻译（吸收 PR #116，Closes #117）：
@@ -40,8 +58,21 @@ func prepareBodyInner(src []byte) []byte {
 	if _, has := obj["stream_options"]; !has {
 		obj["stream_options"] = map[string]any{"include_usage": true}
 	}
-	normalizeToolChoice(obj)
+	// 内容分片归一（file/document/audio → text）放在最前：上游只认 text 与
+	// image_url，其它类型整条请求 400 11101，且之后每条重放都会再撞。
+	normalizeParts(obj)
 	normalizeRoles(obj) // developer → system（上游对 developer 角色触发内容过滤误杀）
+	// 历史思考改写成 reasoning：WorkBuddy 丢弃 reasoning_content（magpie 实测）。
+	asReasoning(obj)
+	if opt.workbuddy {
+		// 只有 tool_calls、content 为空的 assistant 历史在 kimi-k3.1-pro 上会被拒。
+		callText(obj)
+		// 首条必须是 system（上游 11128 "first message is not system prompt"）。
+		ensureLeadingSystem(obj)
+	}
+	// 工具名净化 + JSON Schema 修补（Kimi/deepseek 对 enum/items/根类型挑剔）。
+	names := fitTools(obj)
+	normalizeToolChoice(obj)
 
 	// tool 配对修补（见 tool_pairing.go）：先全量修补（补悬空/删孤儿/重排），
 	// 再走 repack+cleanup 兜底（后者管到 Repair 跳过的空 id 边角）。所有模型一律
@@ -59,13 +90,21 @@ func prepareBodyInner(src []byte) []byte {
 		// 否则 repack 单独生效的结果会被原 slice 覆盖丢失。
 		obj["messages"] = msgs
 	}
+	if opt.workbuddy {
+		// 客户端没点名思考档时按上游目录的默认档注入（短输出预算不注入）。
+		injectDefaultEffort(obj, opt.defaultEffort)
+	}
 	// 出站脱敏（规则见 sanitize.go）
 	sanitizeMessagesInPlace(obj)
+	if opt.workbuddy {
+		// 记忆：这个 system prompt 之前用「加逗号」或「搬进 user」通过过，本次直接照做。
+		applyKnownSystemShape(obj)
+	}
 	out, err := json.Marshal(obj)
 	if err != nil {
-		return src
+		return src, nil
 	}
-	return out
+	return out, names
 }
 
 // translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游

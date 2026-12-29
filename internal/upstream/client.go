@@ -194,6 +194,12 @@ type Client struct {
 	refreshMu sync.Mutex
 	renewed   map[string]renewedToken
 	refused   map[string]refusedToken
+
+	// efforts 是目录接口声明的「模型 → 默认思考档」，供请求整形时注入
+	// （magpie withDefaultEffort 同口径）。目录没拉到前为空，不注入。
+	efforts sync.Map
+	// afterTools 记录已确认需要「工具结果后补空 assistant」的模型（11153）。
+	afterTools sync.Map
 }
 
 // renewedToken 是最近一次成功续期的结果。Key 同时记录旧、新 refresh token，
@@ -463,11 +469,88 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 // ChatStreamAuth 与 ChatStream 相同，额外返回上游响应头。
 // 聊天路径据此看 401 的 WWW-Authenticate: invalid_token —— 裸 401 是前台
 // 拒绝，不是登录态失效（magpie 0.2.92 实测）。其他渠道不实现这个可选接口。
+//
+// 请求体先按 magpie 口径整形（PrepareBodyWithNames），被上游以 11128 渠道指纹
+// 或 11153 会话形状拒绝时，在同一次调用内按阶梯改写重试：
+//
+//	11128：加逗号 → system 搬进 user（成功形状按 system 摘要记住）
+//	11153：工具结果后补一条空 assistant
 func (c *Client) ChatStreamAuth(a *auth.Auth, body []byte) (io.ReadCloser, int, []byte, http.Header, error) {
+	prepared, names := prepareBodyWithNames(body, shapeOptions{workbuddy: true, defaultEffort: c.defaultEffortOf})
+	rc, status, raw, hdr, err := c.chatSend(a, prepared, body)
+	if err != nil || status != http.StatusBadRequest {
+		return restoreNames(rc, names), status, raw, hdr, err
+	}
+	chat := chatOf(prepared)
+	if chat == nil {
+		return restoreNames(rc, names), status, raw, hdr, err
+	}
+	key := systemKeyOf(chat)
+	// ① 加逗号（agent 开场句）
+	if isRefusalBody(string(raw)) {
+		if v := cloneChat(chat); v != nil && commaShape(v) {
+			if next := marshalChat(v); next != nil {
+				log.Printf("chat 11128 comma retry uid=%s", a.UID)
+				rc2, st2, raw2, hdr2, err2 := c.chatSend(a, next, body)
+				if err2 != nil {
+					return nil, 0, nil, nil, err2
+				}
+				rc, status, raw, hdr = rc2, st2, raw2, hdr2
+				chat = v
+				if status < http.StatusBadRequest {
+					rememberShape(true, key)
+					rc = restoreNames(rc, names)
+					return rc, status, raw, hdr, nil
+				}
+			}
+		}
+	}
+	// ② system 搬进 user（<instructions> 包裹）
+	if status == http.StatusBadRequest && isRefusalBody(string(raw)) {
+		if v := cloneChat(chat); v != nil && moveSystemToUser(v) {
+			if next := marshalChat(v); next != nil {
+				log.Printf("chat 11128 move retry uid=%s", a.UID)
+				rc2, st2, raw2, hdr2, err2 := c.chatSend(a, next, body)
+				if err2 != nil {
+					return nil, 0, nil, nil, err2
+				}
+				rc, status, raw, hdr = rc2, st2, raw2, hdr2
+				chat = v
+				if status < http.StatusBadRequest {
+					rememberShape(false, key)
+					rc = restoreNames(rc, names)
+					return rc, status, raw, hdr, nil
+				}
+			}
+		}
+	}
+	// ③ 11153：工具结果后补空 assistant
+	if status == http.StatusBadRequest && isAfterToolsRefusal(string(raw)) {
+		model, _ := chat["model"].(string)
+		if _, known := c.afterTools.Load(model); !known {
+			if v := cloneChat(chat); v != nil && replyAfterTools(v) {
+				if next := marshalChat(v); next != nil {
+					log.Printf("chat 11153 after-tools retry uid=%s model=%s", a.UID, model)
+					rc2, st2, raw2, hdr2, err2 := c.chatSend(a, next, body)
+					if err2 != nil {
+						return nil, 0, nil, nil, err2
+					}
+					rc, status, raw, hdr = rc2, st2, raw2, hdr2
+					if status < http.StatusBadRequest {
+						c.afterTools.Store(model, true)
+						rc = restoreNames(rc, names)
+						return rc, status, raw, hdr, nil
+					}
+				}
+			}
+		}
+	}
+	return restoreNames(rc, names), status, raw, hdr, nil
+}
+
+// chatSend 发一次 chat 请求（gzip + 客户端头 + 错误分类日志 + diag 落盘）。
+func (c *Client) chatSend(a *auth.Auth, prepared, original []byte) (io.ReadCloser, int, []byte, http.Header, error) {
 	url := c.chatBase(a) + "/v2/chat/completions"
-	// prepared：脱敏后的最终请求体（ChatStream 级保留一份，ErrContentBlocked 时
-	// 供 diag 落盘——落的是发往上游的真实字节，不是调用方原始 body）。
-	prepared := PrepareBody(body)
 	// 官方桌面 CLI 的 chat body 走 gzip（magpie gzipped() 同口径）；不带这个
 	// 头是与真实客户端最明显的形态差之一。
 	wire, gz := gzipBody(prepared)
@@ -478,7 +561,7 @@ func (c *Client) ChatStreamAuth(a *auth.Auth, body []byte) (io.ReadCloser, int, 
 	if gz {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
-	conv, turn := conversationAnchors(body)
+	conv, turn := conversationAnchors(original)
 	ChatHeaders(req, a, conv, turn)
 	req, cancel := idle.WithCancel(req)
 	hc := c.HTTP
@@ -508,6 +591,16 @@ func (c *Client) ChatStreamAuth(a *auth.Auth, body []byte) (io.ReadCloser, int, 
 	}
 	// 成功分支：cancel 所有权交给 idle.Monitor（其 Close 会 cancel；静默超时也会 cancel）。
 	return idle.Monitor(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, resp.Header, nil
+}
+
+// defaultEffortOf 是目录里该模型的默认思考档；目录未拉到/未声明时为空。
+func (c *Client) defaultEffortOf(model string) string {
+	v, ok := c.efforts.Load(strings.TrimSpace(model))
+	if !ok {
+		return ""
+	}
+	s, _ := v.(string)
+	return s
 }
 
 // gzipBody 压缩 chat 请求体；空体或压缩失败时保持原样。
@@ -641,6 +734,9 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 		}
 		// 思考档位（issue #96）：目录 reasoning 对象原样透传，缺失不编造
 		mi.ReasoningEfforts, mi.DefaultReasoningEffort, mi.CanDisableThinking = applyCatalogReasoning(&m)
+		if mi.DefaultReasoningEffort != "" {
+			c.efforts.Store(mi.ID, mi.DefaultReasoningEffort)
+		}
 		out = append(out, mi)
 	}
 	if len(out) == 0 {
